@@ -1,0 +1,40 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    background-color: #E5E5EA;
+  }
+}
+
+.ios-scroll-area {
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+}
+
+.ios-scroll-area::-webkit-scrollbar {
+  display: none;
+}
+
+.imgSquare {
+  aspect-ratio: 1 / 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.imgSquare img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center;
+}
