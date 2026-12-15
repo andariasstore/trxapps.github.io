@@ -6,6 +6,8 @@ import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
   return {
+    // Root user-site repository: https://trxapps.github.io/
+    base: '/',
     plugins: [
       react(),
       tailwindcss(),
