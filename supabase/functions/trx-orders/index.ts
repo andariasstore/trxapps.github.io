@@ -17,6 +17,31 @@ const text = (value: unknown, max = 500) =>
   typeof value === "string" ? value.trim().slice(0, max) : "";
 
 const phonePattern = /^\+[1-9][0-9]{7,14}$/;
+
+const encJwt = new TextEncoder();
+function decJwt(value: string) {
+  const base = value.replaceAll("-", "+").replaceAll("_", "/");
+  return Uint8Array.from(atob(base.padEnd(Math.ceil(base.length / 4) * 4, "=")), c => c.charCodeAt(0));
+}
+async function getCustomerId(req: Request): Promise<string | null> {
+  const auth = req.headers.get("authorization");
+  if (!auth) return null;
+  if (!auth.startsWith("Bearer ")) throw new Error("UNAUTHORIZED");
+  const secret = Deno.env.get("TRX_JWT_SECRET") ?? "";
+  if (encJwt.encode(secret).length < 32) throw new Error("JWT_SECRET_NOT_CONFIGURED");
+  const parts = auth.slice(7).split(".");
+  if (parts.length !== 3) throw new Error("UNAUTHORIZED");
+  try {
+    const header = JSON.parse(new TextDecoder().decode(decJwt(parts[0])));
+    const claims = JSON.parse(new TextDecoder().decode(decJwt(parts[1])));
+    if (header.alg !== "HS256" || claims.iss !== "trx-custom-auth" || claims.aud !== "trx-store" ||
+        typeof claims.sub !== "string" || !Number.isInteger(claims.exp) || claims.exp <= Math.floor(Date.now()/1000)) throw new Error();
+    const key = await crypto.subtle.importKey("raw", encJwt.encode(secret), {name:"HMAC",hash:"SHA-256"}, false, ["verify"]);
+    if (!await crypto.subtle.verify("HMAC", key, decJwt(parts[2]), encJwt.encode(parts[0]+"."+parts[1]))) throw new Error();
+    return claims.sub;
+  } catch { throw new Error("UNAUTHORIZED"); }
+}
+
 const paymentMethods = new Set(["cash", "online_banking", "ewallet", "qr"]);
 
 function mapRpcError(message: string, code?: string) {
@@ -41,6 +66,12 @@ Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: corsHeaders });
   if (req.method !== "POST") return json({ error: "METHOD_NOT_ALLOWED" }, 405);
 
+  let customerId: string | null;
+  try { customerId = await getCustomerId(req); }
+  catch (error) {
+    const message = error instanceof Error ? error.message : "UNAUTHORIZED";
+    return json({ error: message === "JWT_SECRET_NOT_CONFIGURED" ? "SERVER_CONFIGURATION_ERROR" : "UNAUTHORIZED" }, message === "JWT_SECRET_NOT_CONFIGURED" ? 500 : 401);
+  }
   const idempotencyKey = text(req.headers.get("x-idempotency-key"), 128);
   if (!idempotencyKey) return json({ error: "IDEMPOTENCY_KEY_REQUIRED" }, 400);
 
@@ -100,6 +131,7 @@ Deno.serve(async (req: Request) => {
   });
 
   const p_order = {
+    customer_id: customerId,
     customer_name: customerName,
     customer_phone: customerPhone,
     shipping_name: shippingName,

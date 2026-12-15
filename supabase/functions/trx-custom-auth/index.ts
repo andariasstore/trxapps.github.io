@@ -1,143 +1,53 @@
 import { createClient } from "npm:@supabase/supabase-js@2.57.4";
-
-const corsHeaders = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
-  "Access-Control-Allow-Methods": "POST, OPTIONS",
-};
-const json = (body: unknown, status = 200) =>
-  new Response(JSON.stringify(body), {
-    status,
-    headers: { ...corsHeaders, "Content-Type": "application/json" },
-  });
-const phonePattern = /^\+[1-9][0-9]{7,14}$/;
-const encoder = new TextEncoder();
-const ITERATIONS = 310_000;
-
-// Best-effort per-isolate throttling. It is intentionally not represented as
-// durable/distributed rate limiting because the agreed schema has no limiter table.
-const attempts = new Map<string, { count: number; resetAt: number }>();
-function rateLimited(key: string): boolean {
-  const now = Date.now();
-  const current = attempts.get(key);
-  if (!current || current.resetAt <= now) {
-    attempts.set(key, { count: 1, resetAt: now + 60_000 });
-    return false;
-  }
-  current.count += 1;
-  return current.count > 8;
-}
-function bytesToBase64(bytes: Uint8Array): string {
-  let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary);
-}
-function base64ToBytes(value: string): Uint8Array {
-  return Uint8Array.from(atob(value), (c) => c.charCodeAt(0));
-}
-async function derive(password: string, salt: Uint8Array): Promise<Uint8Array> {
-  const key = await crypto.subtle.importKey("raw", encoder.encode(password), "PBKDF2", false, ["deriveBits"]);
-  const bits = await crypto.subtle.deriveBits(
-    { name: "PBKDF2", hash: "SHA-256", salt, iterations: ITERATIONS },
-    key,
-    256,
-  );
-  return new Uint8Array(bits);
-}
-async function hashPassword(password: string): Promise<string> {
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-  const hash = await derive(password, salt);
-  return `pbkdf2-sha256$${ITERATIONS}$${bytesToBase64(salt)}$${bytesToBase64(hash)}`;
-}
-async function verifyPassword(password: string, stored: string): Promise<boolean> {
-  const [algorithm, rounds, saltText, hashText] = stored.split("$");
-  if (algorithm !== "pbkdf2-sha256" || Number(rounds) !== ITERATIONS || !saltText || !hashText) return false;
-  const expected = base64ToBytes(hashText);
-  const actual = await derive(password, base64ToBytes(saltText));
-  if (actual.length !== expected.length) return false;
-  let difference = 0;
-  for (let i = 0; i < actual.length; i++) difference |= actual[i] ^ expected[i];
-  return difference === 0;
-}
-const clean = (v: unknown, max: number) => typeof v === "string" ? v.trim().slice(0, max) : "";
-
-Deno.serve(async (req: Request) => {
-  if (req.method === "OPTIONS") return new Response("ok", { headers: corsHeaders });
-  if (req.method !== "POST") return json({ error: "METHOD_NOT_ALLOWED" }, 405);
-
-  const path = new URL(req.url).pathname.split("/").filter(Boolean).pop();
-  if (path !== "register" && path !== "login") return json({ error: "NOT_FOUND" }, 404);
-
-  const forwarded = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? "unknown";
-  if (rateLimited(`${path}:${forwarded}`)) return json({ error: "RATE_LIMITED" }, 429);
-
-  let body: Record<string, unknown>;
-  try {
-    body = await req.json();
-    if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error();
-  } catch {
-    return json({ error: "INVALID_REQUEST" }, 400);
-  }
-
-  const phone = clean(body.phone, 20);
-  const password = typeof body.password === "string" ? body.password : "";
-  if (!phonePattern.test(phone) || password.length < 12 || password.length > 128) {
-    return json({ error: "INVALID_REQUEST", message: "Use an E.164 phone number and a password of 12–128 characters." }, 400);
-  }
-
-  const supabaseUrl = Deno.env.get("SUPABASE_URL");
-  const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? Deno.env.get("SUPABASE_SECRET_KEY");
-  if (!supabaseUrl || !serviceKey) return json({ error: "SERVER_CONFIGURATION_ERROR" }, 500);
-  const admin = createClient(supabaseUrl, serviceKey, {
-    auth: { autoRefreshToken: false, persistSession: false },
-  });
-
-  if (path === "register") {
-    const name = clean(body.name, 120);
-    const email = clean(body.email, 254).toLowerCase() || null;
-    if (!name || (body.email && (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)))) {
-      return json({ error: "INVALID_REQUEST" }, 400);
-    }
-
-    const passwordHash = await hashPassword(password);
-    const { data, error } = await admin.from("trx_customers").insert({
-      name, phone, email, password_hash: passwordHash,
-    }).select("id,name,phone,email,created_at").single();
-
-    if (error) {
-      if (error.code === "23505") {
-        const message = error.message.toLowerCase().includes("email")
-          ? "EMAIL_ALREADY_REGISTERED"
-          : "PHONE_ALREADY_REGISTERED";
-        return json({ error: message }, 409);
-      }
-      console.error("trx-custom-auth register error", error);
-      return json({ error: "AUTH_OPERATION_FAILED" }, 500);
-    }
-    return json({
-      success: true,
-      customer: data,
-      authentication: { persistent: false, token_issued: false, session_created: false },
-    }, 201);
-  }
-
-  const { data: customer, error } = await admin
-    .from("trx_customers")
-    .select("id,name,phone,email,password_hash")
-    .eq("phone", phone)
-    .maybeSingle();
-
-  if (error) {
-    console.error("trx-custom-auth login lookup error", error);
-    return json({ error: "AUTH_OPERATION_FAILED" }, 500);
-  }
-  const valid = customer ? await verifyPassword(password, customer.password_hash) : false;
-  if (!valid) return json({ error: "INVALID_CREDENTIALS" }, 401);
-
-  const { password_hash: _passwordHash, ...profile } = customer;
-  return json({
-    success: true,
-    customer: profile,
-    authentication: { persistent: false, token_issued: false, session_created: false },
-  });
+const cors = { "Access-Control-Allow-Origin":"*", "Access-Control-Allow-Headers":"authorization, x-client-info, apikey, content-type", "Access-Control-Allow-Methods":"GET, POST, OPTIONS" };
+const json=(body:unknown,status=200)=>new Response(JSON.stringify(body),{status,headers:{...cors,"Content-Type":"application/json"}});
+const enc=new TextEncoder(), phonePattern=/^\+[1-9][0-9]{7,14}$/, rounds=310000, ttl=604800;
+const attempts=new Map<string,{count:number;until:number}>();
+const clean=(v:unknown,n:number)=>typeof v==="string"?v.trim().slice(0,n):"";
+function b64(bytes:Uint8Array){let s="";for(const b of bytes)s+=String.fromCharCode(b);return btoa(s).replaceAll("=","").replaceAll("+","-").replaceAll("/","_");}
+function unb64(s:string){s=s.replaceAll("-","+").replaceAll("_","/");return Uint8Array.from(atob(s.padEnd(Math.ceil(s.length/4)*4,"=")),c=>c.charCodeAt(0));}
+async function key(){const s=Deno.env.get("TRX_JWT_SECRET")??"";if(enc.encode(s).length<32)throw new Error("JWT_SECRET_NOT_CONFIGURED");return crypto.subtle.importKey("raw",enc.encode(s),{name:"HMAC",hash:"SHA-256"},false,["sign","verify"]);}
+async function issue(sub:string){const now=Math.floor(Date.now()/1000),h=b64(enc.encode(JSON.stringify({alg:"HS256",typ:"JWT"}))),p=b64(enc.encode(JSON.stringify({iss:"trx-custom-auth",aud:"trx-store",sub,iat:now,exp:now+ttl}))),input=h+"."+p;return input+"."+b64(new Uint8Array(await crypto.subtle.sign("HMAC",await key(),enc.encode(input))));}
+async function verify(token:string){const a=token.split(".");if(a.length!==3)return null;try{const h=JSON.parse(new TextDecoder().decode(unb64(a[0]))),p=JSON.parse(new TextDecoder().decode(unb64(a[1])));if(h.alg!=="HS256"||p.iss!=="trx-custom-auth"||p.aud!=="trx-store"||typeof p.sub!=="string"||!Number.isInteger(p.exp)||p.exp<=Date.now()/1000)return null;return await crypto.subtle.verify("HMAC",await key(),unb64(a[2]),enc.encode(a[0]+"."+a[1]))?p as {sub:string}:null;}catch{return null;}}
+function b64raw(b:Uint8Array){let s="";for(const x of b)s+=String.fromCharCode(x);return btoa(s);}
+function unraw(s:string){return Uint8Array.from(atob(s),c=>c.charCodeAt(0));}
+async function derive(p:string,s:Uint8Array){const k=await crypto.subtle.importKey("raw",enc.encode(p),"PBKDF2",false,["deriveBits"]);return new Uint8Array(await crypto.subtle.deriveBits({name:"PBKDF2",hash:"SHA-256",salt:s,iterations:rounds},k,256));}
+async function hash(p:string){const s=crypto.getRandomValues(new Uint8Array(16));return "pbkdf2-sha256$"+rounds+"$"+b64raw(s)+"$"+b64raw(await derive(p,s));}
+async function check(p:string,v:string){const [alg,r,s,h]=v.split("$");if(alg!=="pbkdf2-sha256"||Number(r)!==rounds||!s||!h)return false;const x=await derive(p,unraw(s)),y=unraw(h);if(x.length!==y.length)return false;let d=0;for(let i=0;i<x.length;i++)d|=x[i]^y[i];return d===0;}
+function limited(k:string){const now=Date.now(),v=attempts.get(k);if(!v||v.until<now){attempts.set(k,{count:1,until:now+60000});return false;}return ++v.count>8;}
+Deno.serve(async req=>{
+ if(req.method==="OPTIONS")return new Response("ok",{headers:cors});
+ const path=new URL(req.url).pathname.split("/").filter(Boolean).at(-1)??"";
+ const secret=Deno.env.get("TRX_JWT_SECRET")??"";
+ if(enc.encode(secret).length<32)return json({error:"SERVER_CONFIGURATION_ERROR",message:"TRX_JWT_SECRET must be set to a random value of at least 32 characters."},500);
+ const url=Deno.env.get("SUPABASE_URL"),service=Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")??Deno.env.get("SUPABASE_SECRET_KEY");
+ if(!url||!service)return json({error:"SERVER_CONFIGURATION_ERROR"},500);
+ const db=createClient(url,service,{auth:{autoRefreshToken:false,persistSession:false}});
+ if(req.method==="GET"&&(path==="me"||path==="orders")){
+  const h=req.headers.get("authorization")??"",claims=h.startsWith("Bearer ")?await verify(h.slice(7)):null;
+  if(!claims)return json({error:"UNAUTHORIZED"},401);
+  if(path==="me"){const {data,error}=await db.from("trx_customers").select("id,name,phone,email,created_at").eq("id",claims.sub).maybeSingle();if(error||!data)return json({error:"CUSTOMER_NOT_FOUND"},404);return json({success:true,customer:data});}
+  const {data:rows,error}=await db.from("trx_orders").select("*").eq("customer_id",claims.sub).order("created_at",{ascending:false}).limit(100);
+  if(error)return json({error:"ORDERS_FETCH_FAILED"},500);
+  const ids=(rows??[]).map((x:{id:string})=>x.id),{data:items,error:itemError}=ids.length?await db.from("trx_order_items").select("*").in("order_id",ids):{data:[],error:null};
+  if(itemError)return json({error:"ORDERS_FETCH_FAILED"},500);
+  return json({success:true,orders:(rows??[]).map(x=>({...x,items:(items??[]).filter(i=>i.order_id===x.id)}))});
+ }
+ if(req.method!=="POST"||(path!=="register"&&path!=="login"))return json({error:"NOT_FOUND"},404);
+ const ip=req.headers.get("x-forwarded-for")?.split(",")[0]?.trim()??"unknown";if(limited(path+":"+ip))return json({error:"RATE_LIMITED"},429);
+ let body:Record<string,unknown>;try{body=await req.json();if(!body||typeof body!=="object"||Array.isArray(body))throw 0;}catch{return json({error:"INVALID_REQUEST"},400);}
+ const phone=clean(body.phone,20),password=typeof body.password==="string"?body.password:"";
+ if(!phonePattern.test(phone)||password.length<12||password.length>128)return json({error:"INVALID_REQUEST"},400);
+ if(path==="register"){
+  const name=clean(body.name,120),email=clean(body.email,254).toLowerCase()||null;
+  if(!name||(body.email&&(!email||!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))))return json({error:"INVALID_REQUEST"},400);
+  const {data,error}=await db.from("trx_customers").insert({name,phone,email,password_hash:await hash(password)}).select("id,name,phone,email,created_at").single();
+  if(error){if(error.code==="23505")return json({error:error.message.toLowerCase().includes("email")?"EMAIL_ALREADY_REGISTERED":"PHONE_ALREADY_REGISTERED"},409);console.error(error);return json({error:"AUTH_OPERATION_FAILED"},500);}
+  return json({success:true,token:await issue(data.id),token_type:"Bearer",expires_in:ttl,customer:data},201);
+ }
+ const {data:customer,error}=await db.from("trx_customers").select("id,name,phone,email,password_hash").eq("phone",phone).maybeSingle();
+ if(error)return json({error:"AUTH_OPERATION_FAILED"},500);
+ if(!customer||!await check(password,customer.password_hash))return json({error:"INVALID_CREDENTIALS"},401);
+ const {password_hash:_passwordHash,...profile}=customer;
+ return json({success:true,token:await issue(customer.id),token_type:"Bearer",expires_in:ttl,customer:profile});
 });
