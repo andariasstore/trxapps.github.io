@@ -39,8 +39,10 @@ jobs:
       - name: Build Vite application
         run: bun run build
 
-      - name: Add GitHub Pages SPA fallback
-        run: cp dist/index.html dist/404.html
+      - name: Prepare GitHub Pages static output
+        run: |
+          cp dist/index.html dist/404.html
+          touch dist/.nojekyll
 
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5
