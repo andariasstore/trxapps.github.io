@@ -1,0 +1,20 @@
+project_id = "trxapps"
+
+[api]
+enabled = true
+schemas = ["public", "graphql_public"]
+extra_search_path = ["public", "extensions"]
+max_rows = 1000
+
+[db]
+port = 54322
+major_version = 17
+
+[functions.trx-products]
+verify_jwt = false
+
+[functions.trx-orders]
+verify_jwt = false
+
+[functions.trx-custom-auth]
+verify_jwt = false
