@@ -19,6 +19,24 @@ const text = (value: unknown, max = 500) =>
 const phonePattern = /^\+[1-9][0-9]{7,14}$/;
 
 const encJwt = new TextEncoder();
+
+let cachedJwtSecret: string | null = null;
+async function getJwtSecret() {
+  if (cachedJwtSecret) return cachedJwtSecret;
+  const url = Deno.env.get("SUPABASE_URL") ?? "";
+  const service = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? Deno.env.get("SUPABASE_SECRET_KEY") ?? "";
+  if (!url || !service) throw new Error("JWT_SECRET_NOT_CONFIGURED");
+  const response = await fetch(url + "/rest/v1/rpc/trx_get_jwt_secret", {
+    method: "POST",
+    headers: { apikey: service, Authorization: "Bearer " + service, "Content-Type": "application/json" },
+    body: "{}",
+  });
+  const secret = await response.json().catch(() => null);
+  if (!response.ok || typeof secret !== "string" || new TextEncoder().encode(secret).length < 32) throw new Error("JWT_SECRET_NOT_CONFIGURED");
+  cachedJwtSecret = secret;
+  return secret;
+}
+
 function decJwt(value: string) {
   const base = value.replaceAll("-", "+").replaceAll("_", "/");
   return Uint8Array.from(atob(base.padEnd(Math.ceil(base.length / 4) * 4, "=")), c => c.charCodeAt(0));
@@ -27,8 +45,7 @@ async function getCustomerId(req: Request): Promise<string | null> {
   const auth = req.headers.get("authorization");
   if (!auth) return null;
   if (!auth.startsWith("Bearer ")) throw new Error("UNAUTHORIZED");
-  const secret = Deno.env.get("TRX_JWT_SECRET") ?? "";
-  if (encJwt.encode(secret).length < 32) throw new Error("JWT_SECRET_NOT_CONFIGURED");
+  const secret = await getJwtSecret();
   const parts = auth.slice(7).split(".");
   if (parts.length !== 3) throw new Error("UNAUTHORIZED");
   try {

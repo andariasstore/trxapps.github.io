@@ -2,11 +2,29 @@ import { createClient } from "npm:@supabase/supabase-js@2.57.4";
 const cors = { "Access-Control-Allow-Origin":"*", "Access-Control-Allow-Headers":"authorization, x-client-info, apikey, content-type", "Access-Control-Allow-Methods":"GET, POST, OPTIONS" };
 const json=(body:unknown,status=200)=>new Response(JSON.stringify(body),{status,headers:{...cors,"Content-Type":"application/json"}});
 const enc=new TextEncoder(), phonePattern=/^\+[1-9][0-9]{7,14}$/, rounds=310000, ttl=604800;
+
+let cachedJwtSecret: string | null = null;
+async function getJwtSecret() {
+  if (cachedJwtSecret) return cachedJwtSecret;
+  const url = Deno.env.get("SUPABASE_URL") ?? "";
+  const service = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? Deno.env.get("SUPABASE_SECRET_KEY") ?? "";
+  if (!url || !service) throw new Error("JWT_SECRET_NOT_CONFIGURED");
+  const response = await fetch(url + "/rest/v1/rpc/trx_get_jwt_secret", {
+    method: "POST",
+    headers: { apikey: service, Authorization: "Bearer " + service, "Content-Type": "application/json" },
+    body: "{}",
+  });
+  const secret = await response.json().catch(() => null);
+  if (!response.ok || typeof secret !== "string" || new TextEncoder().encode(secret).length < 32) throw new Error("JWT_SECRET_NOT_CONFIGURED");
+  cachedJwtSecret = secret;
+  return secret;
+}
+
 const attempts=new Map<string,{count:number;until:number}>();
 const clean=(v:unknown,n:number)=>typeof v==="string"?v.trim().slice(0,n):"";
 function b64(bytes:Uint8Array){let s="";for(const b of bytes)s+=String.fromCharCode(b);return btoa(s).replaceAll("=","").replaceAll("+","-").replaceAll("/","_");}
 function unb64(s:string){s=s.replaceAll("-","+").replaceAll("_","/");return Uint8Array.from(atob(s.padEnd(Math.ceil(s.length/4)*4,"=")),c=>c.charCodeAt(0));}
-async function key(){const s=Deno.env.get("TRX_JWT_SECRET")??"";if(enc.encode(s).length<32)throw new Error("JWT_SECRET_NOT_CONFIGURED");return crypto.subtle.importKey("raw",enc.encode(s),{name:"HMAC",hash:"SHA-256"},false,["sign","verify"]);}
+async function key(){const s=await getJwtSecret();return crypto.subtle.importKey("raw",enc.encode(s),{name:"HMAC",hash:"SHA-256"},false,["sign","verify"]);}
 async function issue(sub:string){const now=Math.floor(Date.now()/1000),h=b64(enc.encode(JSON.stringify({alg:"HS256",typ:"JWT"}))),p=b64(enc.encode(JSON.stringify({iss:"trx-custom-auth",aud:"trx-store",sub,iat:now,exp:now+ttl}))),input=h+"."+p;return input+"."+b64(new Uint8Array(await crypto.subtle.sign("HMAC",await key(),enc.encode(input))));}
 async function verify(token:string){const a=token.split(".");if(a.length!==3)return null;try{const h=JSON.parse(new TextDecoder().decode(unb64(a[0]))),p=JSON.parse(new TextDecoder().decode(unb64(a[1])));if(h.alg!=="HS256"||p.iss!=="trx-custom-auth"||p.aud!=="trx-store"||typeof p.sub!=="string"||!Number.isInteger(p.exp)||p.exp<=Date.now()/1000)return null;return await crypto.subtle.verify("HMAC",await key(),unb64(a[2]),enc.encode(a[0]+"."+a[1]))?p as {sub:string}:null;}catch{return null;}}
 function b64raw(b:Uint8Array){let s="";for(const x of b)s+=String.fromCharCode(x);return btoa(s);}
@@ -18,8 +36,7 @@ function limited(k:string){const now=Date.now(),v=attempts.get(k);if(!v||v.until
 Deno.serve(async req=>{
  if(req.method==="OPTIONS")return new Response("ok",{headers:cors});
  const path=new URL(req.url).pathname.split("/").filter(Boolean).at(-1)??"";
- const secret=Deno.env.get("TRX_JWT_SECRET")??"";
- if(enc.encode(secret).length<32)return json({error:"SERVER_CONFIGURATION_ERROR",message:"TRX_JWT_SECRET must be set to a random value of at least 32 characters."},500);
+ try { await getJwtSecret(); } catch { return json({error:"SERVER_CONFIGURATION_ERROR"},500); }
  const url=Deno.env.get("SUPABASE_URL"),service=Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")??Deno.env.get("SUPABASE_SECRET_KEY");
  if(!url||!service)return json({error:"SERVER_CONFIGURATION_ERROR"},500);
  const db=createClient(url,service,{auth:{autoRefreshToken:false,persistSession:false}});
