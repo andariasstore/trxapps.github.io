@@ -648,6 +648,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     const normalizePhone = (value: string) => {
       const digits = value.replace(/\\D/g, '');
       if (value.trim().startsWith('+')) return '+' + digits;
+      if (digits.startsWith('60')) return '+' + digits;
       return digits.startsWith('0') ? '+60' + digits.slice(1) : '+60' + digits;
     };
     const phone = normalizePhone(shippingForm.phone);
