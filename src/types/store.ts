@@ -87,6 +87,8 @@ export interface OrderTimelineStep {
 
 export interface Order {
   id: string;
+  orderNumber?: string;
+  paymentStatus?: string;
   date: string;
   status: string;
   subtotal: number;

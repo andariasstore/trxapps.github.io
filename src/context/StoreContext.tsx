@@ -1,3 +1,4 @@
+import { useAuth } from './AuthContext';
 import React, {
   createContext,
   useCallback,
@@ -161,6 +162,7 @@ interface StoreContextValue {
 const StoreContext = createContext<StoreContextValue | undefined>(undefined);
 
 export function StoreProvider({ children }: { children: React.ReactNode }) {
+  const { token, orders: accountOrders, refreshOrders } = useAuth();
   // 1. Live API Catalog State
   const [mappedProducts, setMappedProducts] = useState<MappedProduct[]>([]);
   const [isLoadingProducts, setIsLoadingProducts] = useState<boolean>(true);
@@ -282,9 +284,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const [cart, setCart] = useState<CartItem[]>(() =>
     loadStoredJson<CartItem[]>('istore_cart_v1', [])
   );
-  const [orders, setOrders] = useState<Order[]>(() =>
-    loadStoredJson<Order[]>('istore_orders_v1', [])
-  );
+  const [orders, setOrders] = useState<Order[]>([]);
+  useEffect(() => { setOrders(accountOrders); }, [accountOrders]);
+
   const [wishlist, setWishlist] = useState<string[]>(() =>
     loadStoredJson<string[]>('istore_wishlist_v1', [])
   );
@@ -300,13 +302,6 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     }
   }, [cart]);
 
-  useEffect(() => {
-    try {
-      localStorage.setItem('istore_orders_v1', JSON.stringify(orders));
-    } catch {
-      // Ignore storage quota errors
-    }
-  }, [orders]);
 
   useEffect(() => {
     try {
@@ -480,41 +475,16 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     [cart]
   );
 
-  const promoDiscount = useMemo(() => {
-    if (!appliedVoucherCode || cartSubtotal <= 0) return 0;
-    const voucher = AVAILABLE_VOUCHERS.find(
-      (v) => v.code === appliedVoucherCode
-    );
-    if (!voucher || cartSubtotal < voucher.minSpend) return 0;
-    if (voucher.type === 'percent') {
-      return Number(
-        Math.min(150, (cartSubtotal * voucher.value) / 100).toFixed(2)
-      );
-    }
-    if (voucher.type === 'fixed') {
-      return Math.min(cartSubtotal, voucher.value);
-    }
-    return 0;
-  }, [appliedVoucherCode, cartSubtotal]);
+  const promoDiscount = 0;
 
   const discountedSubtotal = useMemo(
     () => Math.max(0, Number((cartSubtotal - promoDiscount).toFixed(2))),
     [cartSubtotal, promoDiscount]
   );
 
-  const shippingFee = useMemo(() => {
-    if (cartSubtotal === 0) return 0;
-    if (deliverySpeed === 'express') {
-      return appliedVoucherCode === 'FREESHIP' ? 10 : 25;
-    }
-    if (cartSubtotal >= 500 || appliedVoucherCode === 'FREESHIP') return 0;
-    return 15;
-  }, [cartSubtotal, deliverySpeed, appliedVoucherCode]);
-
-  const taxAmount = Number((discountedSubtotal * 0.11).toFixed(2));
-  const cartTotal = Number(
-    (discountedSubtotal + shippingFee + taxAmount).toFixed(2)
-  );
+  const shippingFee = cartSubtotal > 0 ? 52 : 0;
+  const taxAmount = 0;
+  const cartTotal = Number((cartSubtotal + shippingFee).toFixed(2));
 
   const unreadNotifCount = useMemo(
     () => notifications.filter((n) => n.unread).length,
@@ -673,83 +643,93 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     []
   );
 
-  const handlePlaceOrder = useCallback(() => {
+  const handlePlaceOrder = useCallback(async () => {
     if (cart.length === 0) return;
-    if (!shippingForm.fullName.trim() || !shippingForm.address.trim()) {
-      showToast('Please enter recipient name and shipping address', 'error');
+    const normalizePhone = (value: string) => {
+      const digits = value.replace(/\\D/g, '');
+      if (value.trim().startsWith('+')) return '+' + digits;
+      return digits.startsWith('0') ? '+60' + digits.slice(1) : '+60' + digits;
+    };
+    const phone = normalizePhone(shippingForm.phone);
+    if (!shippingForm.fullName.trim() || !phone || !shippingForm.address.trim() || !shippingForm.city.trim()) {
+      showToast('Please complete recipient, phone and shipping address', 'error');
       return;
     }
 
     setGlobalLoadingOverlay(true);
+    try {
+      const response = await fetch('https://axednjikcambzbkxyqpp.supabase.co/functions/v1/trx-orders', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-idempotency-key': crypto.randomUUID(),
+          ...(token ? { Authorization: `Bearer ${token}` } : {})
+        },
+        body: JSON.stringify({
+          customer: { name: shippingForm.fullName.trim(), phone },
+          shipping: {
+            name: shippingForm.fullName.trim(),
+            phone,
+            address: shippingForm.address.trim(),
+            city: shippingForm.city.trim(),
+            method: deliverySpeed,
+            notes: orderNote.trim() || undefined
+          },
+          payment_method: paymentMethod,
+          items: cart.map(item => ({ product_id: item.variantId, quantity: item.quantity }))
+        })
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok || !result.order) throw new Error(result.error ?? 'ORDER_CREATION_FAILED');
 
-    setTimeout(() => {
-      const newOrderId = `TRX-${Math.floor(100000 + Math.random() * 900000)}`;
-      const selectedMethodMeta =
-        PAYMENT_METHODS.find((m) => m.id === paymentMethod) ||
-        PAYMENT_METHODS[0];
-      const paymentLabel = paymentChannel
-        ? `${selectedMethodMeta.title} · ${paymentChannel}`
-        : selectedMethodMeta.title;
-      const deliveryLabel =
-        deliverySpeed === 'express'
-          ? 'Express Same-Day Courier'
-          : 'Standard Delivery';
-
+      const row = result.order;
       const newOrder: Order = {
-        id: newOrderId,
-        date: new Date().toLocaleDateString('en-MY', {
-          day: '2-digit',
-          month: 'short',
-          year: 'numeric'
-        }),
-        status: 'Processing',
-        subtotal: cartSubtotal,
-        discount: promoDiscount > 0 ? promoDiscount : undefined,
-        shipping: shippingFee,
-        tax: taxAmount,
-        total: cartTotal,
-        paymentMethod: paymentLabel,
-        deliveryMethod: deliveryLabel,
+        id: row.id,
+        orderNumber: row.order_number,
+        date: new Date(row.created_at ?? Date.now()).toLocaleDateString('en-MY', { day: '2-digit', month: 'short', year: 'numeric' }),
+        status: row.status,
+        paymentStatus: row.payment_status,
+        subtotal: Number(row.subtotal),
+        discount: Number(row.discount_amount),
+        shipping: Number(row.shipping_cost),
+        tax: 0,
+        total: Number(row.total_amount),
+        paymentMethod: row.payment_method ?? paymentMethod,
+        deliveryMethod: row.shipping_method,
         orderNote: orderNote.trim() || undefined,
-        shippingAddress: `${shippingForm.fullName} (${shippingForm.phone}) — ${shippingForm.address}, ${shippingForm.city}`,
+        shippingAddress: `${shippingForm.fullName} (${phone}) — ${shippingForm.address}, ${shippingForm.city}`,
         items: [...cart],
         timeline: [
           { title: 'Order Received', time: 'Just now', done: true },
-          { title: 'Payment Verified', time: 'Completed', done: true },
-          {
-            title: 'Packing at Warehouse',
-            time: 'Estimated today',
-            done: false
-          },
-          { title: 'Shipped by Courier', time: 'Estimated tomorrow', done: false }
+          { title: 'Payment', time: 'Unpaid', done: false },
+          { title: 'Processing', time: 'Pending', done: false },
+          { title: 'Delivery', time: 'Pending', done: false }
         ]
       };
 
-      setOrders((prev) => [newOrder, ...prev]);
+      if (token) {
+        try {
+          const accountOrders = await refreshOrders();
+          setOrders(accountOrders.length ? accountOrders : [newOrder]);
+        } catch {
+          setOrders(prev => [newOrder, ...prev.filter(item => item.id !== newOrder.id)]);
+        }
+      } else {
+        setOrders(prev => [newOrder, ...prev]);
+      }
       setCart([]);
       setAppliedVoucherCode(null);
       setPromoCodeInput('');
       setOrderNote('');
       setDeliverySpeed('standard');
+      navigate(`/order/${encodeURIComponent(newOrder.id)}`, { replace: true });
+      showToast('Order submitted. Payment is not yet confirmed.');
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : 'Unable to place order', 'error');
+    } finally {
       setGlobalLoadingOverlay(false);
-      navigate(`/order/${encodeURIComponent(newOrderId)}`, { replace: true });
-      showToast('Order placed successfully!');
-    }, 650);
-  }, [
-    cart,
-    shippingForm,
-    paymentMethod,
-    paymentChannel,
-    deliverySpeed,
-    cartSubtotal,
-    promoDiscount,
-    shippingFee,
-    taxAmount,
-    cartTotal,
-    orderNote,
-    navigate,
-    showToast
-  ]);
+    }
+  }, [cart, shippingForm, paymentMethod, deliverySpeed, orderNote, token, refreshOrders, navigate, showToast]);
 
   const handleReorder = useCallback(
     (order: Order) => {

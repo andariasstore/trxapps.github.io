@@ -175,17 +175,14 @@ export function CheckoutPage() {
               id: 'standard' as DeliverySpeed,
               title: 'Standard Delivery',
               sub: '1–3 business days',
-              fee:
-                cartSubtotal >= 500 || appliedVoucherCode === 'FREESHIP'
-                  ? 0
-                  : 15,
+              fee: 52,
               icon: Truck
             },
             {
               id: 'express' as DeliverySpeed,
               title: 'Express Same-Day Courier',
               sub: 'Delivered within 4 hours',
-              fee: appliedVoucherCode === 'FREESHIP' ? 10 : 25,
+              fee: 52,
               icon: Zap
             }
           ].map((opt) => {
@@ -311,12 +308,6 @@ export function CheckoutPage() {
             ) : (
               <PriceText amount={shippingFee} decimals={2} />
             )}
-          </span>
-        </div>
-        <div className="flex justify-between text-[14px] text-[#8E8E93]">
-          <span>Tax (11%)</span>
-          <span className="text-[#1C1C1E] font-medium">
-            <PriceText amount={taxAmount} decimals={2} />
           </span>
         </div>
         <div className="pt-2.5 border-t border-[#E5E5EA] flex justify-between items-baseline">
